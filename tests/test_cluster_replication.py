@@ -1,5 +1,5 @@
 """Fast-KV opt-in replica/failover smoke tests. Run with manager and server paths.
-Uses TCP ports 7000, 6381/6382, 7381/7382; run with no existing manager.
+Uses TCP ports 7001, 6381/6382, 7381/7382; run with no existing manager.
 """
 import os
 import pathlib
@@ -65,59 +65,59 @@ def run(manager, server):
         with (root / 'cluster.log').open('w+') as log:
             proc = start(manager, server, root, log)
             try:
-                await_true(lambda: ask(7000, 'PING') == 'PONG')
-                status = ask(7000, 'CLUSTER STATUS')
+                await_true(lambda: ask(7001, 'PING') == 'PONG')
+                status = ask(7001, 'CLUSTER STATUS')
                 assert 'replica=7381' in status, status
-                assert ask(7000, 'SET city old') == 'OK'
-                allocation = ask(7000, 'ALLOCSTATS')
+                assert ask(7001, 'SET city old') == 'OK'
+                allocation = ask(7001, 'ALLOCSTATS')
                 assert 'node=6381 slab_reserved_bytes=' in allocation, allocation
                 assert 'replica=7381 slab_reserved_bytes=' in allocation, allocation
                 assert 'slab_internal_waste_bytes=' in allocation, allocation
                 assert ask(7381, 'GET city') == 'old', 'replica must receive SET'
-                assert ask(7000, 'INCR counter') == '1'
+                assert ask(7001, 'INCR counter') == '1'
                 assert ask(7381, 'GET counter') == '1'
-                assert ask(7000, 'DEL counter') == '1'
+                assert ask(7001, 'DEL counter') == '1'
                 assert ask(7381, 'EXISTS counter') == '0'
                 print('PASS: mirrored SET, INCR, DEL')
 
                 os.kill(pid(status), signal.SIGKILL)
-                await_true(lambda: 'promotions=1' in ask(7000, 'CLUSTER STATUS'))
-                assert ask(7000, 'GET city') == 'old'
-                assert ask(7000, 'WHERE city') == '7381'
+                await_true(lambda: 'promotions=1' in ask(7001, 'CLUSTER STATUS'))
+                assert ask(7001, 'GET city') == 'old'
+                assert ask(7001, 'WHERE city') == '7381'
                 await_true(lambda: ask(6381, 'GET city') == 'old')
                 print('PASS: primary killed, replica promoted, stale primary rebuilt')
 
-                assert ask(7000, 'SET city newest') == 'OK'
+                assert ask(7001, 'SET city newest') == 'OK'
                 assert ask(6381, 'GET city') == 'newest'
-                status = ask(7000, 'CLUSTER STATUS')
+                status = ask(7001, 'CLUSTER STATUS')
                 assert 'port=7381' in status and 'replica=6381' in status
                 os.kill(pid(status), signal.SIGKILL)
-                await_true(lambda: 'promotions=2' in ask(7000, 'CLUSTER STATUS'))
-                assert ask(7000, 'GET city') == 'newest'
+                await_true(lambda: 'promotions=2' in ask(7001, 'CLUSTER STATUS'))
+                assert ask(7001, 'GET city') == 'newest'
                 print('PASS: second failover preserves post-promotion writes')
             finally:
                 stop(proc)
             # Process restart must preserve promoted-primary marker + data.
             proc = start(manager, server, root, log)
             try:
-                await_true(lambda: ask(7000, 'PING') == 'PONG')
-                assert ask(7000, 'GET city') == 'newest'
+                await_true(lambda: ask(7001, 'PING') == 'PONG')
+                assert ask(7001, 'GET city') == 'newest'
                 assert ask(7381, 'GET city') == 'newest'
                 print('PASS: manager restart recovers primary and replica')
-                assert ask(7000, 'SET growing ' + 'x'*1600) == 'OK'
-                assert ask(7000, 'SET big ' + 'y'*2600) == 'OK'
-                status = ask(7000, 'CLUSTER STATUS')
+                assert ask(7001, 'SET growing ' + 'x'*1600) == 'OK'
+                assert ask(7001, 'SET big ' + 'y'*2600) == 'OK'
+                status = ask(7001, 'CLUSTER STATUS')
                 assert 'nodes=2' in status and 'replica=7382' in status, status
                 assert ask(7382, 'GET big') == 'y'*2600
                 print('PASS: scale-out creates replica for new shard')
-                assert ask(7000, 'SET huge ' + 'a'*5000) == 'ERR key exceeds node capacity'
-                assert ask(7000, 'GET city') == 'newest'
+                assert ask(7001, 'SET huge ' + 'a'*5000) == 'ERR key exceeds node capacity'
+                assert ask(7001, 'GET city') == 'newest'
                 print('PASS: oversize rejection leaves existing data untouched')
                 # Losing only a standby does not require primary promotion.
                 old_replica = int(re.search(r'replica_pid=(\d+)', status).group(1))
                 os.kill(old_replica, signal.SIGKILL)
                 await_true(lambda: ask(7381, 'GET city') == 'newest')
-                assert ask(7000, 'SET city alive') == 'OK'
+                assert ask(7001, 'SET city alive') == 'OK'
                 assert ask(7381, 'GET city') == 'alive'
                 print('PASS: crashed standby is resynchronized and writes resume')
                 # Owner-controlled resize should apply to both copies.

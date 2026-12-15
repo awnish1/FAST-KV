@@ -1,1 +1,0 @@
-/usr/bin/c++ -O3 -DNDEBUG -arch arm64 -Wl,-search_paths_first -Wl,-headerpad_max_install_names CMakeFiles/test_eviction.dir/tests/test_eviction.cpp.o CMakeFiles/test_eviction.dir/src/kv_store.cpp.o CMakeFiles/test_eviction.dir/src/memory_manager.cpp.o -o test_eviction

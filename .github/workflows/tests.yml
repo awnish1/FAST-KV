@@ -20,11 +20,15 @@ jobs:
         with:
           node-version: '22'
       - name: Configure
-        run: cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug
       - name: Build
         run: cmake --build build-debug -j 4
       - name: C++ tests
         run: ctest --test-dir build-debug --output-on-failure
+      - name: Cluster replication tests
+        run: python3 tests/test_cluster_replication.py ./build-debug/cluster-manager ./build-debug/fast-kv
+      - name: OS resource tests
+        run: python3 tests/test_os_resources.py ./build-debug/cluster-manager ./build-debug/fast-kv
       - name: Dashboard layout
         run: python3 tests/test_dashboard_layout.py
       - name: Python SDK tests

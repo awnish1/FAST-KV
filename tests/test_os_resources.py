@@ -1,5 +1,5 @@
 """OS-resource smoke test for Fast-KV cluster manager.
-Run away from existing manager/server ports 6381, 7381, 7000.
+Run away from existing manager/server ports 6381, 7381, 7001.
 """
 import os
 import pathlib
@@ -14,7 +14,7 @@ import time
 
 
 def ask(command):
-    with socket.create_connection(("127.0.0.1", 7000), timeout=2) as s:
+    with socket.create_connection(("127.0.0.1", 7001), timeout=2) as s:
         s.sendall((command + "\n").encode())
         data = b""
         while not data.endswith(b"\n"):

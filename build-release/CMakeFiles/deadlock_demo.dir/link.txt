@@ -1,1 +1,0 @@
-/usr/bin/c++ -O3 -DNDEBUG -arch arm64 -Wl,-search_paths_first -Wl,-headerpad_max_install_names CMakeFiles/deadlock_demo.dir/demos/deadlock_demo.cpp.o -o deadlock_demo

@@ -1,6 +1,6 @@
-
 # Generated build files
 /build/
+/build-*/
 /build-debug/
 /cluster-data/
 

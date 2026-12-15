@@ -42,7 +42,20 @@ target_compile_options(fast-kv PRIVATE
 
 # Cluster supervisor/router. POSIX process APIs (fork, waitpid, flock, poll).
 if(UNIX)
-    add_executable(cluster-manager cluster/manager.cpp)
+    add_executable(cluster-manager
+        cluster/main.cpp
+        cluster/common.cpp
+        cluster/manager.cpp
+        cluster/node.cpp
+        cluster/supervisor.cpp
+        cluster/replication.cpp
+        cluster/placement.cpp
+        cluster/lifetime.cpp
+        cluster/resources.cpp
+        cluster/commands.cpp
+        cluster/router.cpp
+        cluster/metrics.cpp
+    )
     target_link_libraries(cluster-manager PRIVATE Threads::Threads)
     target_compile_options(cluster-manager PRIVATE -Wall -Wextra -Wpedantic)
 endif()
