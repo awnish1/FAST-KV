@@ -42,6 +42,8 @@ void ExpiryIndex::replace(std::map<std::string, Bytes> next) {
 }
 
 void ExpiryIndex::set(const std::string& key, Bytes until) {
+    auto current = deadline.find(key);
+    if (current != deadline.end() && current->second == until) return;
     auto next = deadline;
     next[key] = until;
     replace(std::move(next));
@@ -92,19 +94,80 @@ LifetimePolicy lifetimePolicy;
 // accidentally reset a finite TTL. Not a replacement for fsync-based WAL or
 // multi-process transactional storage.
 struct LifetimeIntent {
-    const fs::path path = fs::path("cluster-data") / "pending_lifetime_write";
+    const fs::path path = fs::path("cluster-data") / "lifetime.intent";
+    const fs::path legacy = fs::path("cluster-data") / "pending_lifetime_write";
+    FD file{-1};
+    bool initialized = false;
+    bool pending = false;
+    bool legacyPending = false;
+
+    void initialize() {
+        if (initialized) return;
+        legacyPending = fs::exists(legacy);
+        pending = fs::exists(path) && fs::file_size(path) != 0;
+        if (legacyPending && pending)
+            throw std::runtime_error("multiple pending lifetime intents");
+        initialized = true;
+    }
+
+    void openFile() {
+        if (file.value >= 0) return;
+        file.value = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (file.value < 0) throw std::runtime_error("cannot open lifetime intent");
+    }
+
     void record(const std::string& key, const std::string& value,
                 std::optional<Bytes> deadline) {
-        auto temporary = path.string() + ".tmp";
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("cannot open lifetime intent");
+        initialize();
+        if (pending || legacyPending) throw std::runtime_error("unresolved lifetime intent");
+        std::ostringstream out;
         out << std::quoted(key) << ' ' << std::quoted(value) << ' '
             << (deadline ? std::to_string(*deadline) : "never") << '\n';
-        out.close();
-        if (!out) throw std::runtime_error("cannot write lifetime intent");
-        fs::rename(temporary, path);
+        if (!out) throw std::runtime_error("cannot encode lifetime intent");
+        const auto entry = out.str();
+        openFile();
+        // Publish a complete record before sending any node mutation.
+        pending = true;
+        std::size_t offset = 0;
+        while (offset < entry.size()) {
+            auto n = write(file.value, entry.data() + offset, entry.size() - offset);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) throw std::runtime_error("cannot write lifetime intent");
+            offset += static_cast<std::size_t>(n);
+        }
     }
-    void clear() { if (fs::exists(path)) fs::remove(path); }
+
+    void clear() {
+        if (legacyPending) {
+            fs::remove(legacy);
+            legacyPending = false;
+        }
+        if (!pending) return;
+        openFile();
+        int result;
+        do { result = ftruncate(file.value, 0); } while (result < 0 && errno == EINTR);
+        if (result < 0) throw std::runtime_error("cannot clear lifetime intent");
+        pending = false;
+    }
+
+    std::optional<std::string> readPending() {
+        initialize();
+        if (!pending && !legacyPending) return {};
+        std::ifstream input(legacyPending ? legacy : path, std::ios::binary);
+        if (!input) throw std::runtime_error("cannot read lifetime intent");
+        std::string entry;
+        std::getline(input, entry);
+        if (input.bad()) throw std::runtime_error("cannot read lifetime intent");
+        if (!legacyPending && input.eof()) {
+            // An incomplete record cannot have started a node mutation.
+            input.close();
+            clear();
+            return {};
+        }
+        if (input.fail() || input.peek() != std::char_traits<char>::eof() || input.bad())
+            throw std::runtime_error("corrupt pending lifetime write");
+        return entry;
+    }
 };
 LifetimeIntent lifetimeIntent;
 
@@ -153,8 +216,9 @@ std::string writeWithLifetime(Cluster& cluster, const std::string& key,
 }
 
 void recoverLifetimeWrite(Cluster& cluster) {
-    if (!fs::exists(lifetimeIntent.path)) return;
-    std::ifstream input(lifetimeIntent.path, std::ios::binary);
+    auto entry = lifetimeIntent.readPending();
+    if (!entry) return;
+    std::istringstream input(*entry);
     std::string key, value, expiration, extra;
     if (!(input >> std::quoted(key) >> std::quoted(value) >> expiration) ||
         (input >> extra) || key.empty() || value.empty() ||

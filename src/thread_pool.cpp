@@ -1,6 +1,4 @@
-
 #include "thread_pool.h"
-
 #include <utility>
 
 ThreadPool::ThreadPool(std::size_t threadCount)

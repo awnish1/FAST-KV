@@ -1,4 +1,3 @@
-
 #include "kv_store.h"
 
 #include <functional>

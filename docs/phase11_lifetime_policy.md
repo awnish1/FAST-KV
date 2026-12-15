@@ -71,7 +71,7 @@ The dashboard **Configuration → Developer key lifetime policy** sets the same 
 ## Persistence, backup and limitations
 
 - The default TTL is saved at `cluster-data/default_ttl.meta`; absolute per-key deadlines remain in `cluster-data/expirations.meta` and follow keys during normal migrations/failovers.
-- A single router-side `SET` command records a recoverable intent in `cluster-data/pending_lifetime_write` before modifying the data. On manager restart, an interrupted write is reconciled with its original absolute deadline.
+- A single router-side `SET` command records a recoverable intent in `cluster-data/lifetime.intent` before modifying the data. The manager reuses this file and truncates it after completing a write. A complete pending record is replayed on restart with its original absolute deadline; an incomplete record cannot have started a node write. Legacy `pending_lifetime_write` records are still recovered. This is process-crash recovery, not a power-loss durability guarantee. Offline backups reject a nonempty intent file.
 - Offline backups include the policy automatically; backups refuse a pending unfinished lifetime write.
 - **This remains a prototype**: it is not a proof of strict crash/power-loss atomicity. Metadata is saved using temporary files and rename, but this phase does not add fsync-based durability across all nodes, transactional guarantees, or network-partition consensus. Use locally and do not expose `TTLDEFAULT SET` on public interfaces before Phase 12 authentication.
 - The wire protocol still supports only whitespace-free keys/values; changing the default on a live cluster does not update existing keys, even those that were previously created with the old default.
