@@ -33,7 +33,14 @@ void Cluster::supervise() {
     auto now = Clock::now();
     for (std::size_t i = 0; i < nodes.size(); ++i) {
         auto& primary = *nodes[i];
-        if (!primary.alive()) {
+        if (uncertainPrimary.count(primary.port)) {
+            // A timed-out mutation may still be running even though its
+            // socket has closed. Quiesce the writer before replay/reseeding.
+            primary.terminate();
+            restart(primary);
+            if (!primary.alive()) continue;
+            uncertainPrimary.erase(primary.port);
+        } else if (!primary.alive()) {
             if (replication && replicas[i]->alive() &&
                 stats(replicas[i]->port) && !needsResync.count(primary.port)) {
                 int old = primary.port;
@@ -56,7 +63,13 @@ void Cluster::supervise() {
         if (!replication || !nodes[i]->alive()) continue;
         auto& leader = *nodes[i];
         auto& standby = *replicas[i];
-        if (standby.alive() && stats(standby.port) && !needsResync.count(leader.port)) {
+        // Process exits and known divergence are checked every iteration.
+        // A live standby only needs a periodic RPC heartbeat; every
+        // mirrored mutation still performs its own fresh preflight.
+        if (standby.alive() && !needsResync.count(leader.port) &&
+            (now < standby.nextHealthCheck || stats(standby.port))) {
+            if (now >= standby.nextHealthCheck)
+                standby.nextHealthCheck = Clock::now() + 100ms;
             if (standby.startedAt != Clock::time_point{} &&
                 now - standby.startedAt >= 60s) standby.restartFailures = 0;
             continue;

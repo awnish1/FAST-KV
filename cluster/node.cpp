@@ -99,11 +99,8 @@ std::string exchange(int port, std::string request, int timeoutMs, std::size_t r
 }
 } // namespace
 
-std::optional<Stats> stats(int port) {
-    std::string reply;
-    try { reply = exchange(port, "STATS", 500, 256); }
-    catch (const std::runtime_error&) { return {}; }
-    std::string_view line(reply);
+std::optional<Stats> parseStats(std::string_view line) {
+    if (line.size() > 256) return {};
     if (!line.starts_with("used_bytes=")) return {};
     line.remove_prefix(11);
     auto sep = line.find(" max_bytes=");
@@ -113,6 +110,11 @@ std::optional<Stats> stats(int port) {
     sep = line.find(" keys=");
     if (sep == line.npos || !parseNumber(line.substr(0, sep), s.max) || s.max == 0) return {};
     return s;
+}
+
+std::optional<Stats> stats(int port) {
+    try { return parseStats(exchange(port, "STATS", 500, 256)); }
+    catch (const std::runtime_error&) { return {}; }
 }
 
 bool Node::alive() {
@@ -142,6 +144,7 @@ Node::~Node() { terminate(); }
 
 void start(Node& node, const fs::path& binary, const fs::path& dir, Bytes capacity) {
     invalidate(node.port);
+    node.nextHealthCheck = {};
     auto address = addressFor(node.port);
     {
         FD check(socket(AF_INET, SOCK_STREAM, 0));
@@ -233,7 +236,7 @@ Bytes savedCapacity(const fs::path& file) {
 // A bounded batch overlaps storage RPCs, including reads on the same shard.
 // The manager remains single-threaded: no writes, forks or topology changes
 // occur until every lane is finished or its stream is discarded.
-std::vector<std::string> readNodeBatch(const std::vector<std::pair<int, std::string>>& requests) {
+std::vector<std::string> readNodeBatch(const std::vector<std::pair<int, std::string>>& requests, int timeoutMs) {
     struct Pending {
         int port = 0, fd = -1;
         unsigned lane = 0;
@@ -278,10 +281,10 @@ std::vector<std::string> readNodeBatch(const std::vector<std::pair<int, std::str
         }
         for (std::size_t i = 0; i < requests.size(); ++i) {
             auto& p = pending[i];
-            try { p.fd = acquire(p.port, 1000, p.lane).socket.value; }
+            try { p.fd = acquire(p.port, timeoutMs, p.lane).socket.value; }
             catch (const std::exception& e) { finish(i, "ERR " + std::string(e.what()), true); }
         }
-        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
         while (remaining) {
             std::vector<pollfd> watch;
             std::vector<std::size_t> indices;

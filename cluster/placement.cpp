@@ -149,19 +149,22 @@ std::string placeValue(const std::string& key, const std::string& value,
     int target = 0;
     Bytes bestFree = 0;
     for (const auto& node : cluster.nodes) {
-        auto current = stats(node->port);
+        std::optional<Stats> current;
+        if (node->port == owner) {
+            auto attempt = tryOwnerWrite(owner, key, value, key.size() + previous->size());
+            current = attempt.capacity;
+            if (attempt.reply) {
+                if (*attempt.reply == "OK") rememberOwner(key, owner);
+                else forgetOwner(key);
+                return std::move(*attempt.reply);
+            }
+        } else {
+            current = stats(node->port);
+        }
         if (!current) return "ERR unable to read node capacities";
         largest = std::max(largest, current->max);
         Bytes room = freeBytes(*current);
-        if (node->port == owner) {
-            Bytes oldSize = key.size() + previous->size();
-            if (size <= oldSize || size - oldSize <= room) {
-                auto result = nodeRequest(owner, "SET " + key + " " + value);
-                if (result == "OK") rememberOwner(key, owner);
-                else forgetOwner(key);
-                return result;
-            }
-        } else if (room >= size && room > bestFree) {
+        if (node->port != owner && room >= size && room > bestFree) {
             bestFree = room;
             target = node->port;
         }

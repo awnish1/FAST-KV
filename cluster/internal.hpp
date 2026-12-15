@@ -73,6 +73,7 @@ struct FD {
 sockaddr_in addressFor(int port);
 void makeNonblocking(int fd);
 struct Stats { Bytes used, max; };
+std::optional<Stats> parseStats(std::string_view line);
 std::optional<Stats> stats(int port);
 struct Node {
     int port;
@@ -81,6 +82,7 @@ struct Node {
     unsigned totalRestarts = 0;
     std::chrono::steady_clock::time_point startedAt{};
     std::chrono::steady_clock::time_point retryAfter{};
+    std::chrono::steady_clock::time_point nextHealthCheck{};
     bool alive();
     void terminate();
     ~Node();
@@ -93,11 +95,17 @@ void saveCapacity(const fs::path& file, Bytes bytes);
 Bytes savedCapacity(const fs::path& file);
 std::string nodeRequestRaw(int port, std::string request);
 inline constexpr std::size_t readBatchLimit = 8;
-std::vector<std::string> readNodeBatch(const std::vector<std::pair<int, std::string>>& requests);
+std::vector<std::string> readNodeBatch(const std::vector<std::pair<int, std::string>>& requests, int timeoutMs = 1000);
 extern std::map<int, int> mirrors;
 extern std::set<int> needsResync;
+extern std::set<int> uncertainPrimary;
 void seedStandby(int fromPort, int toPort);
 std::string nodeRequest(int port, std::string request);
+struct OwnerWrite {
+    std::optional<Stats> capacity;
+    std::optional<std::string> reply;
+};
+OwnerWrite tryOwnerWrite(int port, const std::string& key, const std::string& value, Bytes oldSize);
 struct Cluster {
     fs::path binary;
     Bytes capacity;
