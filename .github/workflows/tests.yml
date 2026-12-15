@@ -39,6 +39,10 @@ jobs:
         run: python3 tests/test_parallel_reads.py ./build-debug/cluster-manager ./build-debug/fast-kv
       - name: Parallel write tests
         run: python3 tests/test_parallel_writes.py ./build-debug/cluster-manager ./build-debug/fast-kv
+      - name: Router connection scalability
+        run: |
+          ulimit -n 4096
+          python3 tests/test_router_scale.py ./build-debug/cluster-manager ./build-debug/fast-kv
       - name: OS resource tests
         run: python3 tests/test_os_resources.py ./build-debug/cluster-manager ./build-debug/fast-kv
       - name: Dashboard layout

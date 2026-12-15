@@ -179,6 +179,9 @@ class Router {
     FD listener{socket(AF_INET, SOCK_STREAM, 0)};
     std::map<int, Client> clients;
     RouterMetrics metrics;
+    std::size_t clientLimit = 1024;
+    int lastServed = -1;
+    std::chrono::steady_clock::time_point acceptRetry{};
 public:
     Router();
     ~Router();
