@@ -307,7 +307,7 @@ std::vector<std::string> routeReadBatch(const std::vector<std::string>& lines, C
         if (requests.empty()) return;
         if (requests.size() == 1) serial(positions.front().first);
         else {
-            auto results = readNodeBatch(requests);
+            auto results = nodeRequestBatch(requests);
             for (std::size_t j = 0; j < results.size(); ++j) {
                 auto& [i, key] = positions[j];
                 if (results[j] == "(nil)") {

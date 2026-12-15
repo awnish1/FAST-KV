@@ -95,7 +95,7 @@ void saveCapacity(const fs::path& file, Bytes bytes);
 Bytes savedCapacity(const fs::path& file);
 std::string nodeRequestRaw(int port, std::string request);
 inline constexpr std::size_t readBatchLimit = 8;
-std::vector<std::string> readNodeBatch(const std::vector<std::pair<int, std::string>>& requests, int timeoutMs = 1000);
+std::vector<std::string> nodeRequestBatch(const std::vector<std::pair<int, std::string>>& requests, int timeoutMs = 1000, std::vector<bool>* transportFailures = nullptr);
 extern std::map<int, int> mirrors;
 extern std::set<int> needsResync;
 extern std::set<int> uncertainPrimary;
@@ -155,6 +155,7 @@ std::string writeWithLifetime(Cluster& cluster, const std::string& key,
                               const std::string& value, std::optional<Bytes> deadline);
 void recoverLifetimeWrite(Cluster& cluster);
 std::string route(const std::string& line, Cluster& cluster);
+std::vector<std::string> routeWriteBatch(const std::vector<std::string>& lines, Cluster& cluster);
 std::vector<std::string> routeReadBatch(const std::vector<std::string>& lines, Cluster& cluster);
 class RouterMetrics {
     using Clock = std::chrono::steady_clock;

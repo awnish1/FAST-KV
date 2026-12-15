@@ -89,13 +89,15 @@ void LifetimePolicy::save(std::optional<Bytes> next) {
 
 LifetimePolicy lifetimePolicy;
 
-// One outstanding router write at a time. The intent is written before SET and
+// Each reusable intent covers at most one outstanding router write. It is written before SET and
 // contains an absolute deadline; retrying it after a manager crash cannot
 // accidentally reset a finite TTL. Not a replacement for fsync-based WAL or
 // multi-process transactional storage.
 struct LifetimeIntent {
-    const fs::path path = fs::path("cluster-data") / "lifetime.intent";
-    const fs::path legacy = fs::path("cluster-data") / "pending_lifetime_write";
+    const fs::path path, legacy;
+    LifetimeIntent(fs::path file = "cluster-data/lifetime.intent",
+                   fs::path old = "cluster-data/pending_lifetime_write")
+        : path(std::move(file)), legacy(std::move(old)) {}
     FD file{-1};
     bool initialized = false;
     bool pending = false;
@@ -103,7 +105,7 @@ struct LifetimeIntent {
 
     void initialize() {
         if (initialized) return;
-        legacyPending = fs::exists(legacy);
+        legacyPending = !legacy.empty() && fs::exists(legacy);
         pending = fs::exists(path) && fs::file_size(path) != 0;
         if (legacyPending && pending)
             throw std::runtime_error("multiple pending lifetime intents");
@@ -170,6 +172,21 @@ struct LifetimeIntent {
     }
 };
 LifetimeIntent lifetimeIntent;
+namespace {
+std::array<std::unique_ptr<LifetimeIntent>, maxLocalNodes> shardIntents;
+bool shardIntentsInitialized = false;
+std::size_t shardSlot(int port) {
+    return static_cast<std::size_t>(port >= firstReplicaPort ? port - firstReplicaPort : port - firstPort);
+}
+fs::path shardIntentPath(std::size_t slot) {
+    return fs::path("cluster-data") / ("lifetime-shard-" + std::to_string(slot + 1) + ".intent");
+}
+LifetimeIntent& shardIntent(std::size_t slot) {
+    auto& intent = shardIntents.at(slot);
+    if (!intent) intent = std::make_unique<LifetimeIntent>(shardIntentPath(slot), fs::path{});
+    return *intent;
+}
+} // namespace
 
 // Remove the physical key (and its replica copy) once the absolute deadline passes.
 // On failure, leave the deadline recorded so a later sweep can retry.
@@ -215,8 +232,8 @@ std::string writeWithLifetime(Cluster& cluster, const std::string& key,
     return "OK";
 }
 
-void recoverLifetimeWrite(Cluster& cluster) {
-    auto entry = lifetimeIntent.readPending();
+static void recoverIntent(Cluster& cluster, LifetimeIntent& intent) {
+    auto entry = intent.readPending();
     if (!entry) return;
     std::istringstream input(*entry);
     std::string key, value, expiration, extra;
@@ -242,7 +259,7 @@ void recoverLifetimeWrite(Cluster& cluster) {
         }
         forgetOwner(key);
         expiryIndex.clear(key);
-        lifetimeIntent.clear();
+        intent.clear();
         return;
     }
     int owner = findOwner(cluster, key);
@@ -251,7 +268,133 @@ void recoverLifetimeWrite(Cluster& cluster) {
     auto reply = placeValue(key, value, owner, oldValue, cluster);
     if (reply != "OK") throw std::runtime_error("pending lifetime recovery failed: " + reply);
     if (deadline) expiryIndex.set(key, *deadline); else expiryIndex.clear(key);
-    lifetimeIntent.clear();
+    intent.clear();
+}
+
+void recoverLifetimeWrite(Cluster& cluster) {
+    if (!shardIntentsInitialized) {
+        for (std::size_t slot = 0; slot < maxLocalNodes; ++slot) {
+            if (!fs::exists(shardIntentPath(slot))) continue;
+            auto& intent = shardIntent(slot);
+            intent.initialize();
+            if (intent.pending && slot >= cluster.nodes.size())
+                throw std::runtime_error("pending intent for absent shard");
+        }
+        shardIntentsInitialized = true;
+    }
+    if (!uncertainPrimary.empty()) throw std::runtime_error("primary recovery pending");
+    recoverIntent(cluster, lifetimeIntent);
+    for (auto& intent : shardIntents) if (intent) recoverIntent(cluster, *intent);
+}
+
+// A batch contains at most one non-growing update per logical shard. No TTL,
+// placement, migration, INCR or same-shard mutation can interleave with it.
+std::vector<std::string> routeWriteBatch(const std::vector<std::string>& lines, Cluster& cluster) {
+    std::vector<std::string> replies(lines.size());
+    struct Write { std::size_t index; int port; std::string key, value; };
+    std::vector<Write> group;
+    auto serial = [&](std::size_t i) {
+        try { replies[i] = route(lines[i], cluster); }
+        catch (const std::exception& e) { replies[i] = "ERR " + std::string(e.what()); }
+    };
+    auto fallback = [&] { for (auto& w : group) serial(w.index); };
+    auto flush = [&] {
+        if (group.empty()) return;
+        if (group.size() == 1) { fallback(); group.clear(); return; }
+        try {
+            recoverMove(cluster);
+            recoverLifetimeWrite(cluster);
+            std::vector<std::pair<int, std::string>> probes;
+            for (auto& w : group) probes.emplace_back(w.port, "GET " + w.key);
+            std::vector<bool> failed;
+            auto old = nodeRequestBatch(probes, 1000, &failed);
+            bool eligible = true;
+            for (std::size_t j = 0; j < group.size(); ++j) {
+                auto& w = group[j];
+                if (failed[j] || old[j] == "(nil)" || w.value.size() > old[j].size() ||
+                    cachedOwnerPort(cluster, w.key) != w.port || expiryIndex.deadline.count(w.key) ||
+                    needsResync.count(w.port)) eligible = false;
+            }
+            probes.clear();
+            if (eligible) {
+                for (auto& w : group) {
+                    probes.emplace_back(w.port, "STATS");
+                    if (cluster.replication) probes.emplace_back(mirrors.at(w.port), "STATS");
+                }
+                auto health = nodeRequestBatch(probes, 500);
+                for (auto& reply : health) if (!parseStats(reply)) eligible = false;
+            }
+            if (!eligible) { fallback(); group.clear(); return; }
+
+            // Publish each independent intent before dispatching any mutation.
+            for (auto& w : group) shardIntent(shardSlot(w.port)).record(w.key, w.value, {});
+            probes.clear();
+            for (auto& w : group) probes.emplace_back(w.port, "SET " + w.key + " " + w.value);
+            // Mark the whole set conservatively before sending. An exception at
+            // any later point cannot permit promotion of an unconfirmed copy.
+            for (auto& w : group) {
+                uncertainPrimary.insert(w.port);
+                if (cluster.replication) needsResync.insert(w.port);
+            }
+            auto primary = nodeRequestBatch(probes, 1000, &failed);
+            std::vector<std::size_t> mirrorPositions;
+            probes.clear();
+            for (std::size_t j = 0; j < group.size(); ++j) {
+                auto& w = group[j];
+                if (failed[j] || (primary[j] != "OK" && !primary[j].starts_with("ERR"))) {
+                    replies[w.index] = "ERR primary outcome unknown; recovery pending";
+                    continue;
+                }
+                uncertainPrimary.erase(w.port);
+                if (primary[j] == "OK" && cluster.replication) {
+                    mirrorPositions.push_back(j);
+                    probes.emplace_back(mirrors.at(w.port), "SET " + w.key + " " + w.value);
+                } else {
+                    shardIntent(shardSlot(w.port)).clear();
+                    replies[w.index] = std::move(primary[j]);
+                    if (replies[w.index] != "OK") forgetOwner(w.key);
+                }
+            }
+            if (!probes.empty()) {
+                auto copies = nodeRequestBatch(probes, 1000, &failed);
+                for (std::size_t k = 0; k < copies.size(); ++k) {
+                    auto& w = group[mirrorPositions[k]];
+                    const bool mirrored = !failed[k] && copies[k] == "OK";
+                    shardIntent(shardSlot(w.port)).clear();
+                    if (mirrored) {
+                        needsResync.erase(w.port);
+                        replies[w.index] = "OK";
+                    } else {
+                        forgetOwner(w.key);
+                        replies[w.index] = "ERR replication failed; primary may have committed write";
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            // No serial retry after publishing intents or sending mutations.
+            for (auto& w : group) if (replies[w.index].empty())
+                replies[w.index] = "ERR " + std::string(e.what());
+        }
+        group.clear();
+    };
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        std::istringstream in(lines[i]);
+        std::string op, key, value, extra;
+        in >> op;
+        for (char& c : op) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        int port = 0;
+        if (op == "SET" && (in >> key >> value) && !(in >> extra) &&
+            !lifetimePolicy.seconds && !expiryIndex.deadline.count(key))
+            port = cachedOwnerPort(cluster, key);
+        if (!port) { flush(); serial(i); continue; }
+        if (group.size() >= readBatchLimit / 2 || std::any_of(group.begin(), group.end(),
+                [port](const Write& w) { return w.port == port; })) flush();
+        // A flush may migrate the current key during serialized fallback.
+        if (cachedOwnerPort(cluster, key) != port) { serial(i); continue; }
+        group.push_back({i, port, std::move(key), std::move(value)});
+    }
+    flush();
+    return replies;
 }
 
 } // namespace fastkv::cluster

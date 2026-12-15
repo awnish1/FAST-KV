@@ -234,9 +234,10 @@ Bytes savedCapacity(const fs::path& file) {
 }
 
 // A bounded batch overlaps storage RPCs, including reads on the same shard.
-// The manager remains single-threaded: no writes, forks or topology changes
-// occur until every lane is finished or its stream is discarded.
-std::vector<std::string> readNodeBatch(const std::vector<std::pair<int, std::string>>& requests, int timeoutMs) {
+// No unrelated commands or topology changes interleave with a batch.
+// Mutation callers must use distinct ports and reconcile transport failures.
+std::vector<std::string> nodeRequestBatch(const std::vector<std::pair<int, std::string>>& requests, int timeoutMs, std::vector<bool>* transportFailures) {
+    if (transportFailures) transportFailures->assign(requests.size(), false);
     struct Pending {
         int port = 0, fd = -1;
         unsigned lane = 0;
@@ -252,6 +253,7 @@ std::vector<std::string> readNodeBatch(const std::vector<std::pair<int, std::str
     auto finish = [&](std::size_t i, std::string reply, bool discard) {
         auto& p = pending[i];
         if (discard) connections.erase({p.port, p.lane});
+        if (transportFailures) (*transportFailures)[i] = discard;
         p.done = true;
         replies[i] = std::move(reply);
         --remaining;

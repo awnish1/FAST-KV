@@ -84,6 +84,12 @@ def node(port, capacity):
                     elif op == 'PING':
                         reply = 'PONG'
                     elif op == 'SET':
+                        if take(f'overlap-{port}'):
+                            peer = port + 1 if port in (6381, 7381) else port - 1
+                            (root / f'entered-{port}').touch()
+                            if not wait_for(f'entered-{peer}'):
+                                self.wfile.write(b'ERR mutations did not overlap\n')
+                                continue
                         if port == 6381 and take('reject-primary'):
                             reply = 'ERR primary rejected'
                         elif port == 7381 and take('reject-replica'):

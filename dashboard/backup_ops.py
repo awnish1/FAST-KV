@@ -112,7 +112,8 @@ def _files(root: Path):
                 continue
             if path.is_symlink() or not path.is_file():
                 raise BackupError(f'Refusing non-regular file: {rel}')
-            if rel == 'cluster-data/lifetime.intent':
+            if rel == 'cluster-data/lifetime.intent' or (path.parent == data and
+                    path.name.startswith('lifetime-shard-') and path.name.endswith('.intent')):
                 if path.stat().st_size != 0:
                     raise BackupError(f'Incomplete storage operation detected: {rel}')
                 continue  # Empty reusable journal is runtime state.

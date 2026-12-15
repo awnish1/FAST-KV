@@ -69,7 +69,7 @@ OwnerWrite tryOwnerWrite(int port, const std::string& key, const std::string& va
     if (replicated && !needsResync.count(port)) {
         // The probes are read-only, with no mutation or topology change
         // interleaved before the serialized capacity decision.
-        auto replies = readNodeBatch({{port, "STATS"}, {mirror->second, "STATS"}}, 500);
+        auto replies = nodeRequestBatch({{port, "STATS"}, {mirror->second, "STATS"}}, 500);
         capacity = parseStats(replies[0]);
         standby = parseStats(replies[1]);
     } else {
