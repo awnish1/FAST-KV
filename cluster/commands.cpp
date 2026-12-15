@@ -244,6 +244,9 @@ std::string route(const std::string& line, Cluster& cluster) {
     if (!(in >> key) || (in >> extra))
         return "ERR invalid arguments";
     expireOne(cluster, key);
+    if (op == "GET") {
+        if (auto reply = readCachedOwner(cluster, key)) return *reply;
+    }
     int owner = findOwner(cluster, key);
     if (op == "WHERE") return owner ? std::to_string(owner) : "(nil)";
     if (op == "SET" || op == "INCR") {
@@ -273,7 +276,10 @@ std::string route(const std::string& line, Cluster& cluster) {
     }
     if (!owner) { expiryIndex.clear(key); return op == "GET" ? "(nil)" : "0"; }
     auto result = nodeRequest(owner, line);
-    if (op == "DEL" && result == "1") expiryIndex.clear(key);
+    if (op == "DEL") {
+        forgetOwner(key);
+        if (result == "1") expiryIndex.clear(key);
+    }
     return result;
 }
 

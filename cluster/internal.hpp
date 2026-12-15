@@ -117,6 +117,8 @@ void recoverMove(const Cluster& cluster);
 std::string moveKey(const std::string& key, int source, int dest,
                     const std::optional<std::string>& update = {});
 int findOwner(const Cluster& cluster, const std::string& key);
+std::optional<std::string> readCachedOwner(const Cluster& cluster, const std::string& key);
+void forgetOwner(const std::string& key);
 std::string placeValue(const std::string& key, const std::string& value,
                        int owner, const std::optional<std::string>& previous, Cluster& cluster);
 Bytes unixMillis();

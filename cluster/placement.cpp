@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include <unordered_map>
 
 namespace fastkv::cluster {
 using namespace std::chrono_literals;
@@ -6,6 +7,45 @@ using namespace std::chrono_literals;
 // Only the router writes to the nodes during migration. Its single event loop
 // finishes one command before dispatching the next, including MOVE.
 const fs::path pendingMove = "cluster-data/pending-move";
+
+namespace {
+// Positive hints only. The manager is the sole writer to managed shards.
+// Slots remain stable when a replica is promoted; ports do not.
+constexpr std::size_t maxOwnerHints = 65536;
+constexpr std::size_t maxHintKeyBytes = 256;
+std::unordered_map<std::string, std::size_t> ownerHints;
+
+void rememberOwner(const std::string& key, int port) {
+    if (key.size() > maxHintKeyBytes) return;
+    const auto slot = static_cast<std::size_t>(
+        port >= firstReplicaPort ? port - firstReplicaPort : port - firstPort);
+    if (slot >= maxLocalNodes) return;
+    auto it = ownerHints.find(key);
+    if (it != ownerHints.end()) { it->second = slot; return; }
+    if (ownerHints.size() >= maxOwnerHints) ownerHints.erase(ownerHints.begin());
+    ownerHints.emplace(key, slot);
+}
+
+int hintedPort(const Cluster& cluster, const std::string& key) {
+    auto it = ownerHints.find(key);
+    if (it == ownerHints.end()) return 0;
+    if (it->second >= cluster.nodes.size()) { ownerHints.erase(it); return 0; }
+    return cluster.nodes[it->second]->port;
+}
+} // namespace
+
+void forgetOwner(const std::string& key) { ownerHints.erase(key); }
+
+std::optional<std::string> readCachedOwner(const Cluster& cluster, const std::string& key) {
+    int port = hintedPort(cluster, key);
+    if (!port) return {};
+    // A GET validates a positive hint without an additional EXISTS round trip.
+    // The wire protocol also permits a literal "(nil)" value; fall back to
+    // EXISTS and a full lookup to distinguish it from a missing/evicted key.
+    auto reply = nodeRequest(port, "GET " + key);
+    if (reply == "(nil)") { forgetOwner(key); return {}; }
+    return reply;
+}
 
 bool existsOn(int port, const std::string& key) {
     auto reply = nodeRequest(port, "EXISTS " + key);
@@ -34,6 +74,7 @@ void finishMove(const std::string& key, int source, int dest,
     if (updatedValue && nodeRequest(dest, "GET " + key) != *updatedValue)
         throw std::runtime_error("updated value verification failed");
     fs::remove(pendingMove);
+    rememberOwner(key, dest);
 }
 
 void recoverMove(const Cluster& cluster) {
@@ -56,7 +97,11 @@ std::string moveKey(const std::string& key, int source, int dest,
                     const std::optional<std::string>& update) {
     bool from = existsOn(source,key), to = existsOn(dest,key);
     if (from && to) return "ERR duplicate key";
-    if (!from) return to ? "OK" : "ERR key missing";
+    if (!from) {
+        if (to) rememberOwner(key, dest);
+        else forgetOwner(key);
+        return to ? "OK" : "ERR key missing";
+    }
     auto value = update ? *update : nodeRequest(source, "GET " + key);
     auto s = stats(dest);
     if (!s) return "ERR destination unavailable";
@@ -80,12 +125,16 @@ Bytes freeBytes(const Stats& node) {
 }
 
 int findOwner(const Cluster& cluster, const std::string& key) {
+    int hint = hintedPort(cluster, key);
+    if (hint && existsOn(hint, key)) return hint;
+    forgetOwner(key);
     int owner = 0;
     for (const auto& node : cluster.nodes) {
-        if (!existsOn(node->port, key)) continue;
+        if (node->port == hint || !existsOn(node->port, key)) continue;
         if (owner) throw std::runtime_error("key exists on multiple nodes");
         owner = node->port;
     }
+    if (owner) rememberOwner(key, owner);
     return owner;
 }
 
@@ -102,8 +151,12 @@ std::string placeValue(const std::string& key, const std::string& value,
         Bytes room = freeBytes(*current);
         if (node->port == owner) {
             Bytes oldSize = key.size() + previous->size();
-            if (size <= oldSize || size - oldSize <= room)
-                return nodeRequest(owner, "SET " + key + " " + value);
+            if (size <= oldSize || size - oldSize <= room) {
+                auto result = nodeRequest(owner, "SET " + key + " " + value);
+                if (result == "OK") rememberOwner(key, owner);
+                else forgetOwner(key);
+                return result;
+            }
         } else if (room >= size && room > bestFree) {
             bestFree = room;
             target = node->port;
@@ -116,7 +169,10 @@ std::string placeValue(const std::string& key, const std::string& value,
         target = cluster.launch();
     }
     if (owner) return moveKey(key, owner, target, value);
-    return nodeRequest(target, "SET " + key + " " + value);
+    auto result = nodeRequest(target, "SET " + key + " " + value);
+    if (result == "OK") rememberOwner(key, target);
+    else forgetOwner(key);
+    return result;
 }
 
 } // namespace fastkv::cluster

@@ -119,6 +119,7 @@ void expireOne(Cluster& cluster, const std::string& key) {
         if (result != "1" && result != "0")
             throw std::runtime_error("expiration deletion failed: " + result);
     }
+    forgetOwner(key);
     expiryIndex.clear(key);
 }
 
@@ -175,6 +176,7 @@ void recoverLifetimeWrite(Cluster& cluster) {
             if (result != "1" && result != "0")
                 throw std::runtime_error("pending expiration delete failed");
         }
+        forgetOwner(key);
         expiryIndex.clear(key);
         lifetimeIntent.clear();
         return;
