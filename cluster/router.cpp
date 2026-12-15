@@ -19,19 +19,46 @@ Router::~Router() { for (auto& entry : clients) close(entry.first); }
 
 void Router::tick(Cluster& cluster) {
     std::vector<pollfd> watch{{listener.value, POLLIN, 0}};
+    std::vector<std::string> reads;
+    std::vector<Client*> readClients;
+    auto flushReads = [&] {
+        if (reads.empty()) return;
+        const auto before = std::chrono::steady_clock::now();
+        std::vector<std::string> replies;
+        try { replies = routeReadBatch(reads, cluster); }
+        catch (const std::exception& e) { replies.assign(reads.size(), "ERR " + std::string(e.what())); }
+        const auto elapsed = std::chrono::steady_clock::now() - before;
+        for (std::size_t i = 0; i < reads.size(); ++i) {
+            metrics.record(reads[i], replies[i], elapsed);
+            readClients[i]->output = std::move(replies[i]);
+            readClients[i]->output += '\n';
+        }
+        reads.clear();
+        readClients.clear();
+    };
     for (auto& [fd,c] : clients) {
         if (c.output.empty()) {
             auto end = c.input.find('\n');
             if ((end == std::string::npos ? c.input.size() : end) > maxLine) {
+                flushReads();
                 c.output = "ERR request too large\n";
                 c.closing = true;
             } else if (end != std::string::npos) {
-                const std::string request = c.input.substr(0, end);
+                std::string request = c.input.substr(0, end);
+                c.input.erase(0,end + 1);
                 std::istringstream parsed(request);
                 std::string operation, extra;
                 parsed >> operation;
                 for (char& ch : operation)
                     ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                if (operation == "GET") {
+                    reads.push_back(std::move(request));
+                    readClients.push_back(&c);
+                    if (reads.size() == readBatchLimit) flushReads();
+                    continue;
+                }
+                // Non-GET operations are barriers, including monitoring.
+                flushReads();
                 const bool isMetrics = operation == "METRICS";
                 const auto before = std::chrono::steady_clock::now();
                 try {
@@ -43,9 +70,11 @@ void Router::tick(Cluster& cluster) {
                 }
                 if (!isMetrics) metrics.record(request, c.output, std::chrono::steady_clock::now() - before);
                 c.output += '\n';
-                c.input.erase(0,end + 1);
             }
         }
+    }
+    flushReads();
+    for (auto& [fd,c] : clients) {
         short events = c.output.empty() ? POLLIN : POLLOUT;
         watch.push_back({fd, events, 0});
     }

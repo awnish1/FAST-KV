@@ -283,4 +283,61 @@ std::string route(const std::string& line, Cluster& cluster) {
     return result;
 }
 
+// Overlap independent reads without allowing writes or supervision to interleave.
+std::vector<std::string> routeReadBatch(const std::vector<std::string>& lines, Cluster& cluster) {
+    std::vector<std::string> replies(lines.size());
+    auto serial = [&](std::size_t i) {
+        try { replies[i] = route(lines[i], cluster); }
+        catch (const std::exception& e) { replies[i] = "ERR " + std::string(e.what()); }
+    };
+    if (lines.size() <= 1) {
+        if (!lines.empty()) serial(0);
+        return replies;
+    }
+    try {
+        recoverMove(cluster);
+        recoverLifetimeWrite(cluster);
+    } catch (const std::exception& e) {
+        for (auto& reply : replies) reply = "ERR " + std::string(e.what());
+        return replies;
+    }
+    std::vector<std::pair<int, std::string>> requests;
+    std::vector<std::pair<std::size_t, std::string>> positions;
+    auto flush = [&] {
+        if (requests.empty()) return;
+        if (requests.size() == 1) serial(positions.front().first);
+        else {
+            auto results = readNodeBatch(requests);
+            for (std::size_t j = 0; j < results.size(); ++j) {
+                auto& [i, key] = positions[j];
+                if (results[j] == "(nil)") {
+                    forgetOwner(key);
+                    serial(i);
+                } else replies[i] = std::move(results[j]);
+            }
+        }
+        requests.clear();
+        positions.clear();
+    };
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        std::istringstream in(lines[i]);
+        std::string op, key, extra;
+        in >> op;
+        for (char& c : op) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        int port = 0;
+        if (op == "GET" && (in >> key) && !(in >> extra) && !expiryIndex.deadline.count(key))
+            port = cachedOwnerPort(cluster, key);
+        if (!port) {
+            flush();
+            serial(i);
+        } else {
+            requests.emplace_back(port, "GET " + key);
+            positions.emplace_back(i, std::move(key));
+            if (requests.size() == readBatchLimit) flush();
+        }
+    }
+    flush();
+    return replies;
+}
+
 } // namespace fastkv::cluster

@@ -36,6 +36,10 @@ int hintedPort(const Cluster& cluster, const std::string& key) {
 
 void forgetOwner(const std::string& key) { ownerHints.erase(key); }
 
+int cachedOwnerPort(const Cluster& cluster, const std::string& key) {
+    return hintedPort(cluster, key);
+}
+
 std::optional<std::string> readCachedOwner(const Cluster& cluster, const std::string& key) {
     int port = hintedPort(cluster, key);
     if (!port) return {};

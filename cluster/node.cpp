@@ -7,16 +7,20 @@ namespace fastkv::cluster {
 using namespace std::chrono_literals;
 
 namespace {
-// The manager serializes node RPCs. Each port has one reusable stream
-// and at most one outstanding request. The resize CLI has its own cache.
+// Each lane has one outstanding RPC. Mutations use lane zero; read batches
+// use additional lanes without starting manager threads.
 struct NodeConnection {
     FD socket;
     int timeoutMs = 0;
     explicit NodeConnection(int fd) : socket(fd) {}
 };
-std::map<int, std::unique_ptr<NodeConnection>> connections;
+using ConnectionKey = std::pair<int, unsigned>;
+std::map<ConnectionKey, std::unique_ptr<NodeConnection>> connections;
 
-void invalidate(int port) { connections.erase(port); }
+void invalidate(int port) {
+    auto it = connections.lower_bound({port, 0});
+    while (it != connections.end() && it->first.first == port) it = connections.erase(it);
+}
 
 std::runtime_error socketError(int port, const char* stage, int error) {
     return std::runtime_error("node " + std::to_string(port) + " " + stage +
@@ -33,8 +37,8 @@ void setTimeout(NodeConnection& connection, int port, int milliseconds) {
     connection.timeoutMs = milliseconds;
 }
 
-NodeConnection& acquire(int port, int timeoutMs) {
-    auto found = connections.find(port);
+NodeConnection& acquire(int port, int timeoutMs, unsigned lane = 0) {
+    auto found = connections.find({port, lane});
     if (found != connections.end()) {
         setTimeout(*found->second, port, timeoutMs);
         return *found->second;
@@ -51,7 +55,7 @@ NodeConnection& acquire(int port, int timeoutMs) {
     auto address = addressFor(port);
     if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)))
         throw socketError(port, "connect failed", errno);
-    return *connections.emplace(port, std::move(connection)).first->second;
+    return *connections.emplace(ConnectionKey{port, lane}, std::move(connection)).first->second;
 }
 
 std::string exchange(int port, std::string request, int timeoutMs, std::size_t replyLimit) {
@@ -224,6 +228,115 @@ Bytes savedCapacity(const fs::path& file) {
     if (!(input >> token) || (input >> extra) || !parseNumber(token, n) || !n)
         throw std::runtime_error("invalid node capacity file: " + file.string());
     return n;
+}
+
+// A bounded batch overlaps storage RPCs, including reads on the same shard.
+// The manager remains single-threaded: no writes, forks or topology changes
+// occur until every lane is finished or its stream is discarded.
+std::vector<std::string> readNodeBatch(const std::vector<std::pair<int, std::string>>& requests) {
+    struct Pending {
+        int port = 0, fd = -1;
+        unsigned lane = 0;
+        std::string outgoing, incoming;
+        std::size_t sent = 0;
+        bool done = false;
+    };
+    if (requests.size() > readBatchLimit) throw std::logic_error("read batch too large");
+    std::vector<Pending> pending(requests.size());
+    std::vector<std::string> replies(requests.size());
+    std::map<int, unsigned> nextLane;
+    std::size_t remaining = requests.size();
+    auto finish = [&](std::size_t i, std::string reply, bool discard) {
+        auto& p = pending[i];
+        if (discard) connections.erase({p.port, p.lane});
+        p.done = true;
+        replies[i] = std::move(reply);
+        --remaining;
+    };
+    // If allocation or another unexpected exception escapes, no partial RPC
+    // can be mistaken for the reply to a later request on that connection.
+    try {
+        std::set<ConnectionKey> needed;
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            auto& p = pending[i];
+            p.port = requests[i].first;
+            p.lane = nextLane[p.port]++;
+            p.outgoing = requests[i].second + '\n';
+            if (p.lane) needed.emplace(p.port, p.lane);
+        }
+        // Cap extra read streams across all shards, not just per port.
+        // Never evict a stream needed by this batch or the mutation lane.
+        constexpr std::size_t maxExtraLanes = 16;
+        std::size_t total = needed.size();
+        for (const auto& [key, connection] : connections)
+            if (key.second && !needed.count(key)) ++total;
+        for (auto it = connections.begin(); total > maxExtraLanes && it != connections.end();) {
+            if (it->first.second && !needed.count(it->first)) {
+                it = connections.erase(it);
+                --total;
+            } else ++it;
+        }
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            auto& p = pending[i];
+            try { p.fd = acquire(p.port, 1000, p.lane).socket.value; }
+            catch (const std::exception& e) { finish(i, "ERR " + std::string(e.what()), true); }
+        }
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (remaining) {
+            std::vector<pollfd> watch;
+            std::vector<std::size_t> indices;
+            for (std::size_t i = 0; i < pending.size(); ++i) {
+                auto& p = pending[i];
+                if (p.done) continue;
+                watch.push_back({p.fd, static_cast<short>(p.sent < p.outgoing.size() ? POLLOUT : POLLIN), 0});
+                indices.push_back(i);
+            }
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if (left <= 0) break;
+            int ready = poll(watch.data(), watch.size(), static_cast<int>(left));
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready < 0) throw std::runtime_error("read batch poll failed");
+            if (!ready) break;
+            for (std::size_t j = 0; j < watch.size(); ++j) {
+                auto i = indices[j];
+                auto& p = pending[i];
+                auto events = watch[j].revents;
+                if (!events) continue;
+                try {
+                    if (events & (POLLERR | POLLNVAL)) throw std::runtime_error("node read socket failed");
+                    if (p.sent < p.outgoing.size()) {
+                        if (events & POLLHUP) throw std::runtime_error("node read socket closed");
+                        auto n = send(p.fd, p.outgoing.data() + p.sent, p.outgoing.size() - p.sent, MSG_DONTWAIT);
+                        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                        if (n < 0) throw socketError(p.port, "read send failed", errno);
+                        if (!n) throw std::runtime_error("node read send closed");
+                        p.sent += static_cast<std::size_t>(n);
+                    } else {
+                        char buf[8192];
+                        auto n = recv(p.fd, buf, sizeof(buf), MSG_DONTWAIT);
+                        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                        if (n < 0) throw socketError(p.port, "read receive failed", errno);
+                        if (!n) throw std::runtime_error("node read reply closed");
+                        std::string_view chunk(buf, static_cast<std::size_t>(n));
+                        auto end = chunk.find('\n');
+                        auto length = end == chunk.npos ? chunk.size() : end;
+                        if (length > maxLine - p.incoming.size()) throw std::runtime_error("node read reply too large");
+                        p.incoming.append(chunk.data(), length);
+                        if (end != chunk.npos) {
+                            if (end + 1 != chunk.size()) throw std::runtime_error("unexpected trailing node reply");
+                            finish(i, std::move(p.incoming), false);
+                        }
+                    }
+                } catch (const std::exception& e) { finish(i, "ERR " + std::string(e.what()), true); }
+            }
+        }
+        for (std::size_t i = 0; i < pending.size(); ++i)
+            if (!pending[i].done) finish(i, "ERR node read batch timeout", true);
+    } catch (...) {
+        for (const auto& p : pending) if (p.port) connections.erase({p.port, p.lane});
+        throw;
+    }
+    return replies;
 }
 
 std::string nodeRequestRaw(int port, std::string request) {

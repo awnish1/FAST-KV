@@ -92,6 +92,8 @@ int loadActivePort(unsigned slot);
 void saveCapacity(const fs::path& file, Bytes bytes);
 Bytes savedCapacity(const fs::path& file);
 std::string nodeRequestRaw(int port, std::string request);
+inline constexpr std::size_t readBatchLimit = 8;
+std::vector<std::string> readNodeBatch(const std::vector<std::pair<int, std::string>>& requests);
 extern std::map<int, int> mirrors;
 extern std::set<int> needsResync;
 void seedStandby(int fromPort, int toPort);
@@ -119,6 +121,7 @@ std::string moveKey(const std::string& key, int source, int dest,
 int findOwner(const Cluster& cluster, const std::string& key);
 std::optional<std::string> readCachedOwner(const Cluster& cluster, const std::string& key);
 void forgetOwner(const std::string& key);
+int cachedOwnerPort(const Cluster& cluster, const std::string& key);
 std::string placeValue(const std::string& key, const std::string& value,
                        int owner, const std::optional<std::string>& previous, Cluster& cluster);
 Bytes unixMillis();
@@ -144,6 +147,7 @@ std::string writeWithLifetime(Cluster& cluster, const std::string& key,
                               const std::string& value, std::optional<Bytes> deadline);
 void recoverLifetimeWrite(Cluster& cluster);
 std::string route(const std::string& line, Cluster& cluster);
+std::vector<std::string> routeReadBatch(const std::vector<std::string>& lines, Cluster& cluster);
 class RouterMetrics {
     using Clock = std::chrono::steady_clock;
     struct Window { std::int64_t second = -1; Bytes count = 0, errors = 0; };
