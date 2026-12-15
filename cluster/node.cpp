@@ -235,27 +235,30 @@ Bytes savedCapacity(const fs::path& file) {
 
 // A bounded batch overlaps storage RPCs, including reads on the same shard.
 // No unrelated commands or topology changes interleave with a batch.
-// Mutation callers must use distinct ports and reconcile transport failures.
-std::vector<std::string> nodeRequestBatch(const std::vector<std::pair<int, std::string>>& requests, int timeoutMs, std::vector<bool>* transportFailures) {
+// Ordered commands share one stream. Mutation callers must use distinct
+// pipeline ports and reconcile a failed stream as a whole.
+std::vector<std::vector<std::string>> nodePipelineBatch(const std::vector<std::pair<int, std::vector<std::string>>>& requests, int timeoutMs, std::vector<bool>* transportFailures) {
     if (transportFailures) transportFailures->assign(requests.size(), false);
     struct Pending {
         int port = 0, fd = -1;
         unsigned lane = 0;
         std::string outgoing, incoming;
-        std::size_t sent = 0;
+        std::size_t sent = 0, expected = 0;
+        std::vector<std::string> answers;
         bool done = false;
     };
     if (requests.size() > readBatchLimit) throw std::logic_error("read batch too large");
     std::vector<Pending> pending(requests.size());
-    std::vector<std::string> replies(requests.size());
+    std::vector<std::vector<std::string>> replies(requests.size());
     std::map<int, unsigned> nextLane;
     std::size_t remaining = requests.size();
-    auto finish = [&](std::size_t i, std::string reply, bool discard) {
+    auto finish = [&](std::size_t i, std::string error, bool discard) {
         auto& p = pending[i];
         if (discard) connections.erase({p.port, p.lane});
         if (transportFailures) (*transportFailures)[i] = discard;
         p.done = true;
-        replies[i] = std::move(reply);
+        if (discard) replies[i].assign(p.expected, error);
+        else replies[i] = std::move(p.answers);
         --remaining;
     };
     // If allocation or another unexpected exception escapes, no partial RPC
@@ -266,7 +269,9 @@ std::vector<std::string> nodeRequestBatch(const std::vector<std::pair<int, std::
             auto& p = pending[i];
             p.port = requests[i].first;
             p.lane = nextLane[p.port]++;
-            p.outgoing = requests[i].second + '\n';
+            p.expected = requests[i].second.size();
+            if (!p.expected || p.expected > readBatchLimit) throw std::logic_error("invalid pipeline size");
+            for (const auto& command : requests[i].second) p.outgoing += command + '\n';
             if (p.lane) needed.emplace(p.port, p.lane);
         }
         // Cap extra read streams across all shards, not just per port.
@@ -323,13 +328,20 @@ std::vector<std::string> nodeRequestBatch(const std::vector<std::pair<int, std::
                         if (n < 0) throw socketError(p.port, "read receive failed", errno);
                         if (!n) throw std::runtime_error("node read reply closed");
                         std::string_view chunk(buf, static_cast<std::size_t>(n));
-                        auto end = chunk.find('\n');
-                        auto length = end == chunk.npos ? chunk.size() : end;
-                        if (length > maxLine - p.incoming.size()) throw std::runtime_error("node read reply too large");
-                        p.incoming.append(chunk.data(), length);
-                        if (end != chunk.npos) {
-                            if (end + 1 != chunk.size()) throw std::runtime_error("unexpected trailing node reply");
-                            finish(i, std::move(p.incoming), false);
+                        while (!chunk.empty()) {
+                            auto end = chunk.find('\n');
+                            auto length = end == chunk.npos ? chunk.size() : end;
+                            if (length > maxLine - p.incoming.size()) throw std::runtime_error("node reply too large");
+                            p.incoming.append(chunk.data(), length);
+                            if (end == chunk.npos) break;
+                            chunk.remove_prefix(length + 1);
+                            p.answers.push_back(std::move(p.incoming));
+                            p.incoming.clear();
+                            if (p.answers.size() == p.expected) {
+                                if (!chunk.empty()) throw std::runtime_error("unexpected trailing node reply");
+                                finish(i, {}, false);
+                                break;
+                            }
                         }
                     }
                 } catch (const std::exception& e) { finish(i, "ERR " + std::string(e.what()), true); }
@@ -341,6 +353,15 @@ std::vector<std::string> nodeRequestBatch(const std::vector<std::pair<int, std::
         for (const auto& p : pending) if (p.port) connections.erase({p.port, p.lane});
         throw;
     }
+    return replies;
+}
+
+std::vector<std::string> nodeRequestBatch(const std::vector<std::pair<int, std::string>>& requests, int timeoutMs, std::vector<bool>* transportFailures) {
+    std::vector<std::pair<int, std::vector<std::string>>> pipelines;
+    for (const auto& [port, command] : requests) pipelines.push_back({port, {command}});
+    auto results = nodePipelineBatch(pipelines, timeoutMs, transportFailures);
+    std::vector<std::string> replies;
+    for (auto& result : results) replies.push_back(std::move(result.at(0)));
     return replies;
 }
 

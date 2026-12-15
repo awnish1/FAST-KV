@@ -66,8 +66,16 @@ def run(manager, server, simulated):
                 if simulated:
                     for port in (6381, 6382, 7381, 7382):
                         (root / f'overlap-{port}').touch()
+                    for port in (6381, 6382):
+                        (root / f'trace-{port}').touch()
                 assert pair(proc, ['SET first ccccc', 'SET second ddddd']) == ['OK', 'OK']
                 assert all(j.is_file() and j.stat().st_size == 0 for j in journals)
+                if simulated:
+                    for port in (6381, 6382):
+                        (root / f'trace-{port}').unlink()
+                        commands = (root / f'rpc-{port}.log').read_text().splitlines()
+                        assert commands == ['GET', 'SET'], commands
+                    print('PASS: parallel non-growing writes omit primary capacity and EXISTS probes', flush=True)
                 assert ask(7381, 'GET first') == 'ccccc' and ask(7382, 'GET second') == 'ddddd'
                 if simulated:
                     assert all((root / f'entered-{port}').exists() for port in (6381, 6382, 7381, 7382))

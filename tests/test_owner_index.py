@@ -51,6 +51,10 @@ def run(manager, server):
                 assert wire('GET literal') == '(nil)'
                 assert wire('EXISTS literal') == '1'
                 assert wire('WHERE literal') != '(nil)'
+                assert wire('SET literal new') == 'OK'
+                assert wire('GET literal') == 'new'
+                assert wire('SET literal (nil)') == 'OK'
+                assert wire('EXISTS literal') == '1'
                 assert wire('SET ttl value EX 1') == 'OK'
                 assert wire('GET ttl') == 'value'
                 await_true(lambda: wire('GET ttl') == '(nil)')
@@ -90,8 +94,7 @@ def run(manager, server):
                 assert wire('GET victim') == 'old'
                 assert ask(6381, 'SET filler ' + 'z'*4090) == 'OK'
                 assert ask(6381, 'EXISTS victim') == '0'
-                assert wire('GET victim') == '(nil)'
-                assert wire('WHERE victim') == '(nil)'
+                # Update directly, before a GET/WHERE can invalidate the stale hint.
                 assert wire('SET victim new') == 'OK'
                 assert wire('WHERE victim') == '6382'
                 assert wire('GET victim') == 'new'

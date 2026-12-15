@@ -96,6 +96,8 @@ Bytes savedCapacity(const fs::path& file);
 std::string nodeRequestRaw(int port, std::string request);
 inline constexpr std::size_t readBatchLimit = 8;
 std::vector<std::string> nodeRequestBatch(const std::vector<std::pair<int, std::string>>& requests, int timeoutMs = 1000, std::vector<bool>* transportFailures = nullptr);
+// Each pipeline uses one ordered stream; a transport failure invalidates the entire stream.
+std::vector<std::vector<std::string>> nodePipelineBatch(const std::vector<std::pair<int, std::vector<std::string>>>& requests, int timeoutMs, std::vector<bool>* transportFailures);
 extern std::map<int, int> mirrors;
 extern std::set<int> needsResync;
 extern std::set<int> uncertainPrimary;

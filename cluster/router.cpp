@@ -91,7 +91,7 @@ void Router::tick(Cluster& cluster) {
                 parsed >> operation;
                 for (char& ch : operation)
                     ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-                if (operation == "GET" || (operation == "SET" && cluster.nodes.size() > 1)) {
+                if (operation == "GET" || operation == "SET") {
                     if (batchOp != operation) flushBatch();
                     batchOp = operation;
                     batchLines.push_back(std::move(request));

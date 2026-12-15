@@ -49,7 +49,13 @@ def node(port, capacity):
             for raw in self.rfile:
                 op, *args = raw.decode().split()
                 with lock:
+                    if (root / f'trace-{port}').exists():
+                        with (root / f'rpc-{port}.log').open('a') as trace:
+                            trace.write(op + '\n')
                     if op == 'STATS':
+                        if port == 7381 and take('fast-preflight-fail'):
+                            self.wfile.write(b'ERR replica probe failed\n')
+                            continue
                         # Armed by the preceding primary GET, not by the
                         # test process: supervisor heartbeats cannot consume it.
                         if port == 6381 and (root / 'probe-active').exists():
@@ -76,6 +82,8 @@ def node(port, capacity):
                         used = sum(len(k) + len(v) for k, v in values.items())
                         reply = f'used_bytes={used} max_bytes={capacity} keys={len(values)}'
                     elif op == 'GET':
+                        if port == 6381 and take('arm-fast-fail'):
+                            (root / 'fast-preflight-fail').touch()
                         if port == 6381 and take('arm-probe'):
                             (root / 'probe-active').touch()
                         reply = values.get(args[0], '(nil)')
@@ -138,14 +146,28 @@ def run(manager):
 
                 (root / 'arm-probe').touch()
                 (root / 'probe-fail').touch()
-                assert wire('SET key blocked') == 'ERR replica unavailable; write not applied'
+                assert wire('SET key blocked-longer') == 'ERR replica unavailable; write not applied'
                 assert ask(6381, 'GET key') == 'parallel'
                 assert ask(7381, 'GET key') == 'parallel'
                 print('PASS: failed standby preflight prevents primary mutation', flush=True)
 
+                assert wire('WHERE key') == '6381'
+                (root / 'trace-6381').touch()
+                assert wire('SET key compact') == 'OK'
+                (root / 'trace-6381').unlink()
+                assert (root / 'rpc-6381.log').read_text().splitlines() == ['GET', 'SET']
+                assert ask(7381, 'GET key') == 'compact'
+                print('PASS: warm non-growing SET uses one primary GET and one mutation', flush=True)
+
+                (root / 'arm-fast-fail').touch()
+                assert wire('SET key short') == 'ERR replica unavailable; write not applied'
+                assert ask(6381, 'GET key') == 'compact'
+                assert ask(7381, 'GET key') == 'compact'
+                print('PASS: non-growing SET still requires healthy standby', flush=True)
+
                 (root / 'reject-primary').touch()
                 assert wire('SET key rejected') == 'ERR primary rejected'
-                assert ask(7381, 'GET key') == 'parallel'
+                assert ask(7381, 'GET key') == 'compact'
                 print('PASS: primary rejection does not mutate replica', flush=True)
 
                 (root / 'reject-replica').touch()

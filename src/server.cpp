@@ -6,6 +6,7 @@
 
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -228,7 +229,10 @@ bool Server::start() {
                             }
                             break;
                         }
-                        if (!nonblocking(fd)) { close(fd); continue; }
+                        int one = 1;
+                        if (!nonblocking(fd) || setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) < 0) {
+                            close(fd); continue;
+                        }
                         auto [it, inserted] = clients.try_emplace(fd);
                         if (!inserted || !refresh(fd, it->second)) drop(fd);
                     }
