@@ -1,34 +1,105 @@
 #include "internal.hpp"
 
+#include <cstring>
+#include <netinet/tcp.h>
+
 namespace fastkv::cluster {
 using namespace std::chrono_literals;
 
-std::optional<Stats> stats(int port) {
-    FD fd(socket(AF_INET, SOCK_STREAM, 0));
-    if (fd.value < 0) return {};
-    timeval timeout{0, 500000};
-    if (setsockopt(fd.value, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
-        setsockopt(fd.value, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) return {};
+namespace {
+// The manager serializes node RPCs. Each port has one reusable stream
+// and at most one outstanding request. The resize CLI has its own cache.
+struct NodeConnection {
+    FD socket;
+    int timeoutMs = 0;
+    explicit NodeConnection(int fd) : socket(fd) {}
+};
+std::map<int, std::unique_ptr<NodeConnection>> connections;
+
+void invalidate(int port) { connections.erase(port); }
+
+std::runtime_error socketError(int port, const char* stage, int error) {
+    return std::runtime_error("node " + std::to_string(port) + " " + stage +
+        ": errno=" + std::to_string(error) + " (" + std::strerror(error) + ")");
+}
+
+void setTimeout(NodeConnection& connection, int port, int milliseconds) {
+    if (connection.timeoutMs == milliseconds) return;
+    timeval limit{milliseconds / 1000, (milliseconds % 1000) * 1000};
+    int fd = connection.socket.value;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit)))
+        throw socketError(port, "timeout configuration failed", errno);
+    connection.timeoutMs = milliseconds;
+}
+
+NodeConnection& acquire(int port, int timeoutMs) {
+    auto found = connections.find(port);
+    if (found != connections.end()) {
+        setTimeout(*found->second, port, timeoutMs);
+        return *found->second;
+    }
+    auto connection = std::make_unique<NodeConnection>(socket(AF_INET, SOCK_STREAM, 0));
+    int fd = connection->socket.value;
+    if (fd < 0) throw socketError(port, "socket creation failed", errno);
+    int one = 1;
+    // Storage processes must not inherit manager RPC sockets through exec.
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)))
+        throw socketError(port, "socket configuration failed", errno);
+    setTimeout(*connection, port, timeoutMs);
     auto address = addressFor(port);
-    if (connect(fd.value, reinterpret_cast<sockaddr*>(&address), sizeof(address))) return {};
+    if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)))
+        throw socketError(port, "connect failed", errno);
+    return *connections.emplace(port, std::move(connection)).first->second;
+}
 
-    std::string_view request = "STATS\n";
-    while (!request.empty()) {
-        auto n = send(fd.value, request.data(), request.size(), 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return {};
-        request.remove_prefix(static_cast<std::size_t>(n));
+std::string exchange(int port, std::string request, int timeoutMs, std::size_t replyLimit) {
+    try {
+        int fd = acquire(port, timeoutMs).socket.value;
+        request += '\n';
+        std::size_t offset = 0;
+        while (offset < request.size()) {
+            auto n = send(fd, request.data() + offset, request.size() - offset, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) throw socketError(port, "send failed; outcome unknown", errno);
+            if (n == 0) throw std::runtime_error("node send closed; outcome unknown");
+            offset += static_cast<std::size_t>(n);
+        }
+        std::string reply;
+        char buf[8192];
+        for (;;) {
+            auto n = recv(fd, buf, sizeof(buf), 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) throw socketError(port, "receive failed; outcome unknown", errno);
+            if (n == 0) throw std::runtime_error("node " + std::to_string(port) +
+                                                " reply closed; outcome unknown");
+            std::string_view chunk(buf, static_cast<std::size_t>(n));
+            auto end = chunk.find('\n');
+            auto length = end == chunk.npos ? chunk.size() : end;
+            if (length > replyLimit - reply.size())
+                throw std::runtime_error("node reply too large; outcome unknown");
+            reply.append(chunk.data(), length);
+            if (end != chunk.npos) {
+                if (end + 1 != chunk.size())
+                    throw std::runtime_error("unexpected trailing node response; outcome unknown");
+                return reply;
+            }
+        }
+    } catch (...) {
+        // A partial send/reply cannot be safely resumed on a new connection.
+        // Discard the stream; the next independent request reconnects.
+        invalidate(port);
+        throw;
     }
+}
+} // namespace
 
+std::optional<Stats> stats(int port) {
     std::string reply;
-    char buf[128];
-    while (reply.find('\n') == std::string::npos) {
-        auto n = recv(fd.value, buf, sizeof(buf), 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0 || reply.size() + n > 256) return {};
-        reply.append(buf, static_cast<std::size_t>(n));
-    }
-    std::string_view line(reply.data(), reply.find('\n'));
+    try { reply = exchange(port, "STATS", 500, 256); }
+    catch (const std::runtime_error&) { return {}; }
+    std::string_view line(reply);
     if (!line.starts_with("used_bytes=")) return {};
     line.remove_prefix(11);
     auto sep = line.find(" max_bytes=");
@@ -46,11 +117,13 @@ bool Node::alive() {
     pid_t r;
     do { r = waitpid(pid, &status, WNOHANG); } while (r < 0 && errno == EINTR);
     if (r == 0) return true;
+    invalidate(port);
     pid = -1;
     return false;
 }
 
 void Node::terminate() {
+    invalidate(port);
     if (!alive()) return;
     kill(pid, SIGTERM);
     for (int i = 0; i < 100 && alive(); ++i) std::this_thread::sleep_for(20ms);
@@ -64,6 +137,7 @@ void Node::terminate() {
 Node::~Node() { terminate(); }
 
 void start(Node& node, const fs::path& binary, const fs::path& dir, Bytes capacity) {
+    invalidate(node.port);
     auto address = addressFor(node.port);
     {
         FD check(socket(AF_INET, SOCK_STREAM, 0));
@@ -153,32 +227,7 @@ Bytes savedCapacity(const fs::path& file) {
 }
 
 std::string nodeRequestRaw(int port, std::string request) {
-    FD fd(socket(AF_INET, SOCK_STREAM, 0));
-    timeval limit{1, 0};
-    auto addr = addressFor(port);
-    if (fd.value < 0 ||
-        setsockopt(fd.value, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) ||
-        setsockopt(fd.value, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit)) ||
-        connect(fd.value, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)))
-        throw std::runtime_error("node unavailable: " + std::to_string(port));
-    request += '\n';
-    std::size_t offset = 0;
-    while (offset < request.size()) {
-        auto n = send(fd.value, request.data() + offset, request.size() - offset, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) throw std::runtime_error("node send failed; outcome unknown");
-        offset += static_cast<std::size_t>(n);
-    }
-    std::string response;
-    char buf[8192];
-    while (response.size() <= maxLine) {
-        auto n = recv(fd.value, buf, sizeof(buf), 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) throw std::runtime_error("node reply lost; outcome unknown");
-        response.append(buf, static_cast<std::size_t>(n));
-        if (response.back() == '\n') { response.pop_back(); return response; }
-    }
-    throw std::runtime_error("node reply too large");
+    return exchange(port, std::move(request), 1000, maxLine);
 }
 
 } // namespace fastkv::cluster

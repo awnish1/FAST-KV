@@ -27,6 +27,8 @@ jobs:
         run: ctest --test-dir build-debug --output-on-failure
       - name: Cluster replication tests
         run: python3 tests/test_cluster_replication.py ./build-debug/cluster-manager ./build-debug/fast-kv
+      - name: Sustained router traffic
+        run: python3 tests/test_node_connection_reuse.py ./build-debug/cluster-manager ./build-debug/fast-kv
       - name: OS resource tests
         run: python3 tests/test_os_resources.py ./build-debug/cluster-manager ./build-debug/fast-kv
       - name: Dashboard layout
